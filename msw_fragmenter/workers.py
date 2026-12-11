@@ -2,7 +2,13 @@ import multiprocessing as mp
 import secrets
 import threading
 import time
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    ProcessPoolExecutor,
+    ThreadPoolExecutor,
+    as_completed,
+    wait,
+)
 
 import numpy as np
 from PySide6 import QtCore
@@ -11,6 +17,8 @@ from PySide6.QtCore import QThread, Signal
 from .degrade import (
     apply_subtle_fragment_artifacts,
     degrade_chunk_worker,
+    plan_degrade_blocks,
+    select_degrade_blocks,
     simple_block_degrade,
 )
 from .fragmentation import (
@@ -342,16 +350,17 @@ class DegradePreviewThread(QtCore.QThread):
     progress = Signal(int, int, str)
     result = Signal(np.ndarray)
 
-    def __init__(self, source, settings):
+    def __init__(self, source, settings, seed=None):
         super().__init__()
         self.source = source.copy()
         self.settings = settings
+        self.seed = int(seed) if seed is not None else secrets.randbits(64)
         self._abort_event = threading.Event()
         self._executor = None
 
     def abort(self):
         # The worker thread owns the executor. Shutting it down from the UI
-        # thread can race with submit() and as_completed().
+        # thread can race with submit() and wait().
         self._abort_event.set()
 
     def run(self):
@@ -361,6 +370,8 @@ class DegradePreviewThread(QtCore.QThread):
             h, w = self.source.shape[:2]
             estimated_blocks = h * w * density / max(1, block_size * block_size)
             max_workers = min(mp.cpu_count(), 4)
+            seed_sequence = np.random.SeedSequence(self.seed)
+            plan_sequence, *chunk_sequences = seed_sequence.spawn(max_workers + 1)
             if estimated_blocks < 50 or max_workers <= 1:
                 degraded = simple_block_degrade(
                     self.source,
@@ -370,16 +381,44 @@ class DegradePreviewThread(QtCore.QThread):
                     self.settings["noise_strength"],
                     self.settings["brightness_strength"],
                     self.settings["color_strength"],
+                    seed=plan_sequence,
+                    abort_cb=self._abort_event.is_set,
                 )
-                if not self._abort_event.is_set():
+                if degraded is not None and not self._abort_event.is_set():
                     self.result.emit(degraded)
+                return
+
+            # 方塊在整張圖上一次規劃，各直條只套用相交部分，避免直條接縫。
+            plan = plan_degrade_blocks(
+                self.source,
+                block_size,
+                self.settings["rand_range"],
+                density,
+                self.settings["brightness_strength"],
+                self.settings["color_strength"],
+                rng=np.random.default_rng(plan_sequence),
+            )
+            if self._abort_event.is_set():
+                return
+            if plan is None:
+                self.result.emit(self.source.copy())
                 return
 
             boundaries = np.linspace(0, w, max_workers + 1, dtype=int)
             tasks = []
             for index in range(max_workers):
-                x0, x1 = boundaries[index], boundaries[index + 1]
-                tasks.append(((self.source[:, x0:x1].copy(), self.settings), x0, x1))
+                x0, x1 = int(boundaries[index]), int(boundaries[index + 1])
+                if x0 >= x1:
+                    continue
+                chunk_args = (
+                    self.source[:, x0:x1].copy(),
+                    select_degrade_blocks(plan, x0, x1),
+                    self.settings["noise_strength"],
+                    x0,
+                    chunk_sequences[index],
+                )
+                tasks.append((chunk_args, x0, x1))
+            del plan
 
             out = np.zeros_like(self.source)
             self._executor = ProcessPoolExecutor(max_workers=max_workers)
@@ -390,16 +429,22 @@ class DegradePreviewThread(QtCore.QThread):
                 future = self._executor.submit(degrade_chunk_worker, chunk_args)
                 futures[future] = (x0, x1)
             completed = 0
-            for future in as_completed(futures):
+            pending = set(futures)
+            while pending:
+                # 以短逾時輪詢，取消時不必等目前的直條算完。
                 if self._abort_event.is_set():
                     return
-                x0, x1 = futures[future]
-                try:
-                    out[:, x0:x1] = future.result()
-                except Exception:
-                    out[:, x0:x1] = self.source[:, x0:x1]
-                completed += 1
-                self.progress.emit(completed, len(tasks), "劣化中...")
+                done, pending = wait(
+                    pending, timeout=0.1, return_when=FIRST_COMPLETED
+                )
+                for future in done:
+                    x0, x1 = futures[future]
+                    try:
+                        out[:, x0:x1] = future.result()
+                    except Exception:
+                        out[:, x0:x1] = self.source[:, x0:x1]
+                    completed += 1
+                    self.progress.emit(completed, len(tasks), "劣化中...")
             out[..., 3] = self.source[..., 3]
             if not self._abort_event.is_set():
                 self.result.emit(out)
@@ -409,8 +454,7 @@ class DegradePreviewThread(QtCore.QThread):
                 self.result.emit(self.source)
         finally:
             if self._executor is not None:
-                self._executor.shutdown(
-                    wait=True,
-                    cancel_futures=self._abort_event.is_set(),
-                )
+                aborted = self._abort_event.is_set()
+                # 取消時不等待子程序算完，避免 UI 執行緒的 wait() 卡住畫面。
+                self._executor.shutdown(wait=not aborted, cancel_futures=aborted)
                 self._executor = None

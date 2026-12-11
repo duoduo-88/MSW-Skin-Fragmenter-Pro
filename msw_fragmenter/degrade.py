@@ -1,7 +1,118 @@
-import random
 import secrets
 
 import numpy as np
+
+
+def plan_degrade_blocks(
+    source,
+    block_size,
+    random_range,
+    density,
+    brightness_strength,
+    color_strength,
+    rng=None,
+):
+    """在整張圖上一次規劃劣化方塊。
+
+    平行處理時各直條只套用同一份計畫中與自己相交的部分，方塊可以跨越
+    直條邊界，避免在分割位置留下筆直接縫。沒有可劣化像素時回傳 None。
+    """
+    h, w = source.shape[:2]
+    alpha_mask = source[..., 3] > 0
+    valid_count = int(np.count_nonzero(alpha_mask))
+    if valid_count == 0 or density <= 0:
+        return None
+
+    rng = rng if rng is not None else np.random.default_rng()
+    block_size = max(1, int(block_size))
+    random_range = max(1, int(random_range))
+    block_count = max(
+        1, int(valid_count * float(density) / (block_size * block_size))
+    )
+    valid_flat = np.flatnonzero(alpha_mask.ravel())
+    picks = valid_flat[rng.integers(0, valid_count, size=block_count)]
+    del valid_flat
+    centers_y, centers_x = np.divmod(picks, w)
+    sizes = rng.integers(
+        block_size, block_size * random_range + 1, size=block_count
+    )
+    ys = np.clip(centers_y - sizes // 2, 0, np.maximum(0, h - sizes))
+    xs = np.clip(centers_x - sizes // 2, 0, np.maximum(0, w - sizes))
+    brightness_strength = float(brightness_strength)
+    color_strength = float(color_strength)
+    brightness = 1 + rng.uniform(
+        -brightness_strength, brightness_strength, size=block_count
+    ) / 100.0
+    channel_offsets = rng.uniform(
+        -color_strength, color_strength, size=(block_count, 3)
+    ) / 100.0
+    return {
+        "ys": ys.astype(np.int32),
+        "xs": xs.astype(np.int32),
+        "sizes": sizes.astype(np.int32),
+        "brightness": brightness.astype(np.float32),
+        "channel_offsets": channel_offsets.astype(np.float32),
+    }
+
+
+def select_degrade_blocks(plan, x0, x1):
+    """取出與欄位範圍 [x0, x1) 相交的方塊，保留原本的套用順序。"""
+    if plan is None:
+        return None
+    xs = plan["xs"]
+    selected = (xs < x1) & (xs + plan["sizes"] > x0)
+    return {key: values[selected] for key, values in plan.items()}
+
+
+def apply_degrade_blocks(
+    source,
+    plan,
+    noise_strength,
+    x_offset=0,
+    rng=None,
+    abort_cb=None,
+):
+    """依劣化計畫只改變可見像素的 RGB，完整保留原始 alpha。
+
+    source 可以是整張圖或從 x_offset 開始的直條；超出直條的方塊會被裁切。
+    abort_cb 回報取消時回傳 None。
+    """
+    if plan is None:
+        return source.copy()
+    h, chunk_w = source.shape[:2]
+    out = source.astype(np.float32)
+    alpha_mask = source[..., 3] > 0
+    rng = rng if rng is not None else np.random.default_rng()
+    sigma = float(noise_strength) / 100.0 * 30
+    ys = plan["ys"]
+    xs = plan["xs"].astype(np.int64) - int(x_offset)
+    sizes = plan["sizes"]
+    brightness = plan["brightness"]
+    channel_offsets = plan["channel_offsets"]
+
+    for index in range(len(sizes)):
+        if abort_cb and index % 4096 == 0 and abort_cb():
+            return None
+        y = int(ys[index])
+        size = int(sizes[index])
+        block_x0 = int(xs[index])
+        x0 = max(0, block_x0)
+        x1 = min(chunk_w, block_x0 + size)
+        if x0 >= x1:
+            continue
+        local_mask = alpha_mask[y:y + size, x0:x1]
+        if not np.any(local_mask):
+            continue
+        region = out[y:y + size, x0:x1, :3]
+        patch = region * brightness[index]
+        patch += patch * channel_offsets[index]
+        if sigma > 0:
+            patch += rng.normal(0, sigma, patch.shape)
+        np.clip(patch, 0, 255, out=patch)
+        region[local_mask] = patch[local_mask]
+
+    out[..., 3] = source[..., 3]
+    return np.clip(out, 0, 255).astype(np.uint8)
 
 
 def simple_block_degrade(
@@ -12,60 +123,34 @@ def simple_block_degrade(
     noise_strength,
     brightness_strength,
     color_strength,
+    seed=None,
+    abort_cb=None,
 ):
-    """只改變可見像素的 RGB，完整保留原始 alpha。"""
-    h, w = source.shape[:2]
-    out = source.copy().astype(np.float32)
-    alpha_mask = source[..., 3] > 0
-    valid_coords = np.argwhere(alpha_mask)
-    valid_count = int(valid_coords.shape[0])
-    if valid_count == 0 or density <= 0:
-        out[..., 3] = source[..., 3]
-        return np.clip(out, 0, 255).astype(np.uint8)
-
-    block_size = max(1, int(block_size))
-    random_range = max(1, int(random_range))
-    block_count = max(1, int(valid_count * float(density) / (block_size * block_size)))
-
-    for _ in range(block_count):
-        size = random.randint(block_size, block_size * random_range)
-        y, x = valid_coords[random.randrange(valid_count)]
-        y = int(min(max(0, y - size // 2), max(0, h - size)))
-        x = int(min(max(0, x - size // 2), max(0, w - size)))
-        region = out[y:y + size, x:x + size, :3]
-        if not region.size:
-            continue
-
-        brightness = 1 + random.uniform(-brightness_strength, brightness_strength) / 100.0
-        patch = region * brightness
-        channel_offsets = np.array(
-            [random.uniform(-color_strength, color_strength) for _ in range(3)],
-            dtype=np.float32,
-        ) / 100.0
-        patch += patch * channel_offsets
-        sigma = noise_strength / 100.0 * 30
-        if sigma > 0:
-            patch += np.random.normal(0, sigma, patch.shape)
-        patch = np.clip(patch, 0, 255)
-
-        local_mask = alpha_mask[y:y + size, x:x + size]
-        if np.any(local_mask):
-            region[local_mask] = patch[local_mask]
-
-    out[..., 3] = source[..., 3]
-    return np.clip(out, 0, 255).astype(np.uint8)
+    """單執行緒版本：規劃並套用整張圖的劣化方塊。"""
+    rng = np.random.default_rng(seed)
+    plan = plan_degrade_blocks(
+        source,
+        block_size,
+        random_range,
+        density,
+        brightness_strength,
+        color_strength,
+        rng=rng,
+    )
+    return apply_degrade_blocks(
+        source, plan, noise_strength, rng=rng, abort_cb=abort_cb
+    )
 
 
 def degrade_chunk_worker(args):
-    chunk, settings = args
-    return simple_block_degrade(
+    """程序池工作：套用已規劃好的方塊到單一直條。"""
+    chunk, plan, noise_strength, x_offset, seed = args
+    return apply_degrade_blocks(
         chunk,
-        settings["block_size"],
-        settings["rand_range"],
-        settings["density"],
-        settings["noise_strength"],
-        settings["brightness_strength"],
-        settings["color_strength"],
+        plan,
+        noise_strength,
+        x_offset=x_offset,
+        rng=np.random.default_rng(seed),
     )
 
 

@@ -382,10 +382,16 @@ class PsdExportDialog(QtWidgets.QDialog):
                     continue
                 template_name = row.get("template_name")
                 target_key = row.get("target_key")
+                target_label = row.get("target_label")
                 if isinstance(template_name, str) and isinstance(target_key, str):
-                    clean_rows.append(
-                        {"template_name": template_name, "target_key": target_key}
-                    )
+                    clean_row = {
+                        "template_name": template_name,
+                        "target_key": target_key,
+                    }
+                    # 舊版方案沒有圖層名稱；有名稱時用來偵測範本圖層順序變動。
+                    if isinstance(target_label, str):
+                        clean_row["target_label"] = target_label
+                    clean_rows.append(clean_row)
             plans[name] = {"rows": clean_rows}
         return plans
 
@@ -411,7 +417,8 @@ class PsdExportDialog(QtWidgets.QDialog):
         rows = []
         for row in range(self.table.rowCount()):
             template_path = self.table.cellWidget(row, 1).currentData()
-            target_key = self.table.cellWidget(row, 2).currentData()
+            layer_combo = self.table.cellWidget(row, 2)
+            target_key = layer_combo.currentData()
             if not template_path or target_key is None:
                 raise ValueError(
                     f"「{self.fragment_names[row]}」尚未完整選擇 PSD 檔案與圖層"
@@ -420,6 +427,7 @@ class PsdExportDialog(QtWidgets.QDialog):
                 {
                     "template_name": Path(template_path).name,
                     "target_key": str(target_key),
+                    "target_label": layer_combo.currentText(),
                 }
             )
         return rows
@@ -496,6 +504,14 @@ class PsdExportDialog(QtWidgets.QDialog):
             template_combo.setCurrentIndex(template_index)
             layer_combo = self.table.cellWidget(row_index, 2)
             layer_index = layer_combo.findData(saved.get("target_key"))
+            saved_label = saved.get("target_label")
+            if saved_label and (
+                layer_index < 0 or layer_combo.itemText(layer_index) != saved_label
+            ):
+                # 範本圖層增刪後索引路徑會指向別的圖層，改以圖層名稱重新對應。
+                layer_index = layer_combo.findText(
+                    saved_label, QtCore.Qt.MatchExactly
+                )
             if layer_index < 0:
                 missing.append(
                     f"{saved.get('template_name', '?')} / {saved.get('target_key', '?')}"
@@ -522,6 +538,8 @@ class PsdExportDialog(QtWidgets.QDialog):
         )
 
     def reload_templates(self):
+        # 範本可能已在 Photoshop 中修改；重新整理時必須重新讀取圖層結構。
+        self.layer_cache.clear()
         try:
             ensure_psd_support()
             templates = list_psd_templates(self.template_dir)

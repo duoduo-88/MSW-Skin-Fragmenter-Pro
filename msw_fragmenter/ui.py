@@ -2690,6 +2690,11 @@ class MainWindow(QtWidgets.QWidget):
             self.degrade_panel.make_fragments_btn.setEnabled(
                 self.degrade_source_img is not None
             )
+            if self._auto_degraded_fragment_mode:
+                self.degrade_panel.gen_preview_btn.setEnabled(True)
+                self.degrade_panel.apply_export_btn.setEnabled(
+                    bool(getattr(self, "degrade_preview_pending", None))
+                )
             self.set_status("分片產生失敗，請檢查遮罩與拆解參數", False)
             self._finish_fragment_progress()
             return
@@ -3004,7 +3009,7 @@ class MainWindow(QtWidgets.QWidget):
         self.cancel_restore_preview(silent=True)
         self._initial_snapshot = {
             'fragment_names': [tr(f"碎片 {i+1}") for i in range(len(images))],
-            'fragment_imgs': images[:]
+            'fragment_imgs': [image.copy() for image in images]
         }
 
 
@@ -3015,10 +3020,13 @@ class MainWindow(QtWidgets.QWidget):
         self.fragment_data.clear()
         self.fragment_order.clear()
         self.fragment_visibility.clear()
+        # 快照必須保持唯讀；局部分割等流程會原地修改 fragment_data 的陣列。
         for name, img in zip(self._initial_snapshot['fragment_names'], self._initial_snapshot['fragment_imgs']):
-            self.fragment_data[name] = img
+            self.fragment_data[name] = img.copy()
             self.fragment_order.append(name)
-        self.split_result = self._initial_snapshot['fragment_imgs'][:]
+        self.split_result = [
+            self.fragment_data[name] for name in self.fragment_order
+        ]
         self.normalize_fragment_list_order()
         self.img_wrap.preview.set_image(self.split_result[0])
         self.set_status("已還原初始分割狀態", True)
@@ -3543,7 +3551,12 @@ class MainWindow(QtWidgets.QWidget):
             )
             return
 
-        base_source = self.main_img
+        # 與一鍵拆解、局部分割一致：已掛載劣化圖時優先作為干擾來源。
+        base_source = (
+            self.interference_source_img
+            if self.interference_source_img is not None
+            else self.main_img
+        )
         if base_source is None:
             QtWidgets.QMessageBox.warning(
                 self, "尚未載入主圖",
