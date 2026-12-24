@@ -188,12 +188,14 @@ def export_psd_assignments(
             new_layer = PixelLayer.frompil(
                 image,
                 psd_file=psd,
-                layer_name=(
-                    clean_psd_layer_name(old_layer.name)
-                    or f"碎片圖層 {layer_index + 1}"
-                ),
+                layer_name="layer",
                 top=0,
                 left=0,
+            )
+            # frompil 只能寫入 MacRoman 名稱；name setter 才會寫入 Unicode 圖層名稱。
+            new_layer.name = (
+                clean_psd_layer_name(old_layer.name)
+                or f"碎片圖層 {layer_index + 1}"
             )
             for attr in ("visible", "opacity", "blend_mode"):
                 try:
