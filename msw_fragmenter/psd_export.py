@@ -17,6 +17,8 @@ except ImportError:  # 讓主程式在缺少選用套件時仍可啟動。
     PixelLayer = None
 
 
+# 下拉選單的顯示文字會隨介面語言翻譯，原始圖層名稱另存於此 role。
+LAYER_LABEL_ROLE = QtCore.Qt.UserRole + 1
 INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*]')
 
 
@@ -427,7 +429,7 @@ class PsdExportDialog(QtWidgets.QDialog):
                 {
                     "template_name": Path(template_path).name,
                     "target_key": str(target_key),
-                    "target_label": layer_combo.currentText(),
+                    "target_label": layer_combo.currentData(LAYER_LABEL_ROLE),
                 }
             )
         return rows
@@ -506,12 +508,17 @@ class PsdExportDialog(QtWidgets.QDialog):
             layer_index = layer_combo.findData(saved.get("target_key"))
             saved_label = saved.get("target_label")
             if saved_label and (
-                layer_index < 0 or layer_combo.itemText(layer_index) != saved_label
+                layer_index < 0
+                or layer_combo.itemData(layer_index, LAYER_LABEL_ROLE) != saved_label
             ):
-                # 範本圖層增刪後索引路徑會指向別的圖層，改以圖層名稱重新對應。
-                layer_index = layer_combo.findText(
-                    saved_label, QtCore.Qt.MatchExactly
-                )
+                # 範本圖層增刪後索引路徑會指向別的圖層，改以圖層名稱重新對應；
+                # 同名圖層無法判斷是哪一個，交由使用者重新選擇。
+                matches = [
+                    index
+                    for index in range(layer_combo.count())
+                    if layer_combo.itemData(index, LAYER_LABEL_ROLE) == saved_label
+                ]
+                layer_index = matches[0] if len(matches) == 1 else -1
             if layer_index < 0:
                 missing.append(
                     f"{saved.get('template_name', '?')} / {saved.get('target_key', '?')}"
@@ -583,6 +590,9 @@ class PsdExportDialog(QtWidgets.QDialog):
             targets = self.layer_cache[template_path]
             for target in targets:
                 layer_combo.addItem(target.label, target.key)
+                layer_combo.setItemData(
+                    layer_combo.count() - 1, target.label, LAYER_LABEL_ROLE
+                )
             if not targets:
                 layer_combo.addItem("（PSD 沒有可取代的圖層）", None)
         except Exception as exc:
